@@ -10,3 +10,9 @@ geopy
 shapely
 pyproj
 streamlit
+pandas
+numpy
+geopy
+streamlit
+chardet
+
