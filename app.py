@@ -1,122 +1,141 @@
 import streamlit as st
 import pandas as pd
-import numpy as np
 from geopy.distance import geodesic
+import numpy as np
 
 st.set_page_config(page_title="GPS Quality Check", layout="wide")
-st.title("📍 GPS Quality Check – Outlier Detection")
 
-# =========================
-# CONFIG – CHANGE IF NEEDED
-# =========================
-LAT_COL = "Geopoint1-Latitude"
-LON_COL = "Geopoint1-Longitude"
-VILLAGE_COL = "Village"          # <-- GPS location name
-ENUMERATOR_COL = "Enumerator"    # optional
-DISTANCE_THRESHOLD = 100  # meters
+st.title("📍 GPS Quality Check")
 
-# =========================
-# FILE UPLOAD
-# =========================
-uploaded_file = st.file_uploader("Upload GPS CSV file", type=["csv"])
+uploaded_file = st.file_uploader("Upload CSV file", type=["csv"])
 
-if uploaded_file:
-    try:
-        df = pd.read_csv(uploaded_file, encoding="utf-8")
-    except UnicodeDecodeError:
-        df = pd.read_csv(uploaded_file, encoding="latin1")
-    except pd.errors.EmptyDataError:
-        st.error("❌ The uploaded file is empty.")
-        st.stop()
-
-    st.success(f"✅ File loaded successfully ({len(df)} rows)")
-
-    # =========================
-    # BASIC VALIDATION
-    # =========================
-    required_cols = [LAT_COL, LON_COL, VILLAGE_COL]
-    missing = [c for c in required_cols if c not in df.columns]
-
-    if missing:
-        st.error(f"❌ Missing required columns: {missing}")
-        st.stop()
-
-    # Convert GPS to numeric & drop invalid rows
-    df[LAT_COL] = pd.to_numeric(df[LAT_COL], errors="coerce")
-    df[LON_COL] = pd.to_numeric(df[LON_COL], errors="coerce")
-
-    df = df.dropna(subset=[LAT_COL, LON_COL])
-
-    df = df[
-        (df[LAT_COL].between(-90, 90)) &
-        (df[LON_COL].between(-180, 180))
+# -----------------------------
+# Helper: detect GPS name column
+# -----------------------------
+def detect_gps_name_column(df):
+    possible_cols = [
+        "gps_name",
+        "location_name",
+        "village",
+        "Village",
+        "settlement",
+        "enum_village"
     ]
+    for col in possible_cols:
+        if col in df.columns:
+            return col
+    return None
 
-    # =========================
-    # OUTLIER FUNCTION
-    # =========================
-    def detect_outliers_within_village(data):
-        results = []
 
-        for village, g in data.groupby(VILLAGE_COL):
-            if len(g) < 2:
+# --------------------------------------
+# Detect outliers within same GPS location
+# --------------------------------------
+def detect_outliers_within_village(df, distance_threshold=100):
+    results = []
+
+    gps_name_col = detect_gps_name_column(df)
+
+    # Group by GPS name if exists, otherwise treat all as one group
+    group_cols = [gps_name_col] if gps_name_col else []
+
+    for _, group in df.groupby(group_cols) if group_cols else [(None, df)]:
+
+        # Drop invalid coordinates
+        group = group.dropna(
+            subset=["Geopoint1-Latitude", "Geopoint1-Longitude"]
+        )
+
+        group = group[
+            np.isfinite(group["Geopoint1-Latitude"]) &
+            np.isfinite(group["Geopoint1-Longitude"])
+        ]
+
+        if group.empty:
+            continue
+
+        center_lat = group["Geopoint1-Latitude"].mean()
+        center_lon = group["Geopoint1-Longitude"].mean()
+
+        for _, r in group.iterrows():
+            try:
+                d = geodesic(
+                    (center_lat, center_lon),
+                    (r["Geopoint1-Latitude"], r["Geopoint1-Longitude"])
+                ).meters
+            except ValueError:
                 continue
 
-            center_lat = g[LAT_COL].mean()
-            center_lon = g[LON_COL].mean()
+            row = r.to_dict()
+            row["distance_from_center_m"] = round(d, 2)
+            row["gps_outlier"] = "Yes" if d > distance_threshold else "No"
 
-            for _, r in g.iterrows():
-                try:
-                    dist = geodesic(
-                        (center_lat, center_lon),
-                        (r[LAT_COL], r[LON_COL])
-                    ).meters
-                except ValueError:
-                    continue
+            # 🔹 Add GPS name (original value)
+            if gps_name_col:
+                row["gps_location_name"] = r[gps_name_col]
+            else:
+                row["gps_location_name"] = "Unknown"
 
-                results.append({
-                    "Village": village,
-                    "Latitude": r[LAT_COL],
-                    "Longitude": r[LON_COL],
-                    "Distance_from_center_m": round(dist, 2),
-                    "Outlier": "Yes" if dist > DISTANCE_THRESHOLD else "No",
-                    "Enumerator": r.get(ENUMERATOR_COL, "N/A")
-                })
+            results.append(row)
 
-        return pd.DataFrame(results)
+    return pd.DataFrame(results)
 
-    # =========================
-    # RUN CHECK
-    # =========================
-    result_df = detect_outliers_within_village(df)
 
-    if result_df.empty:
-        st.warning("⚠️ No valid GPS points found for analysis.")
-        st.stop()
+# -----------------------------
+# Main app logic
+# -----------------------------
+if uploaded_file:
+    try:
+        try:
+            df = pd.read_csv(uploaded_file, encoding="utf-8")
+        except UnicodeDecodeError:
+            df = pd.read_csv(uploaded_file, encoding="latin1")
 
-    # =========================
-    # FILTER OUTLIERS
-    # =========================
-    outliers = result_df[result_df["Outlier"] == "Yes"]
+        if df.empty:
+            st.error("Uploaded file is empty.")
+            st.stop()
 
-    st.subheader("🚨 GPS Outliers Detected")
-    st.write(f"Outliers (>{DISTANCE_THRESHOLD} meters from village center)")
+        required_cols = [
+            "Geopoint1-Latitude",
+            "Geopoint1-Longitude"
+        ]
 
-    st.dataframe(
-        outliers.sort_values(
-            ["Village", "Distance_from_center_m"],
-            ascending=[True, False]
-        ),
-        use_container_width=True
-    )
+        missing = [c for c in required_cols if c not in df.columns]
+        if missing:
+            st.error(f"Missing required columns: {missing}")
+            st.stop()
 
-    # =========================
-    # DOWNLOAD
-    # =========================
-    csv = outliers.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "⬇️ Download Outlier Report",
-        csv,
-        "gps_outliers.csv",
-        "text/csv"
-    )
+        df_result = detect_outliers_within_village(df)
+
+        if df_result.empty:
+            st.warning("No valid GPS points found.")
+            st.stop()
+
+        st.success("GPS check completed successfully ✅")
+
+        st.dataframe(
+            df_result[
+                [
+                    "gps_location_name",
+                    "Geopoint1-Latitude",
+                    "Geopoint1-Longitude",
+                    "distance_from_center_m",
+                    "gps_outlier"
+                ]
+            ],
+            use_container_width=True
+        )
+
+        # Download
+        csv = df_result.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "⬇ Download Result",
+            csv,
+            "gps_quality_check_result.csv",
+            "text/csv"
+        )
+
+    except pd.errors.EmptyDataError:
+        st.error("The uploaded file has no data.")
+    except Exception as e:
+        st.error("Unexpected error occurred.")
+        st.exception(e)
