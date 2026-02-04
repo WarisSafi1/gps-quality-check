@@ -230,9 +230,13 @@ def build_polygons(df, level):
     return polygons
 
 
+# =====================================================================
+# TEXT vs GPS CHECK WITH ACTUAL GPS LOCATION NAME
+# =====================================================================
 def text_gps_check(df, level):
     df["GPS_Text_Match_Level"] = level
     df["GPS_Text_Match_Result"] = "UNKNOWN"
+    df["GPS_Location_Name"] = ""  # NEW COLUMN: actual GPS name
 
     polygons = build_polygons(df, level)
 
@@ -240,13 +244,19 @@ def text_gps_check(df, level):
         if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]):
             continue
 
-        poly = polygons.get(r[level])
-        if poly is None:
-            continue
-
         pt = Point(r["Geopoint1-Longitude"], r["Geopoint1-Latitude"])
+        found_name = None
+
+        for name, poly in polygons.items():
+            if poly is None:
+                continue
+            if poly.contains(pt):
+                found_name = name
+                break
+
+        df.loc[idx, "GPS_Location_Name"] = found_name if found_name else "OUTSIDE"
         df.loc[idx, "GPS_Text_Match_Result"] = (
-            "MATCH" if poly.contains(pt) else "MISMATCH"
+            "MATCH" if found_name == r[level] else "MISMATCH"
         )
 
     return df
