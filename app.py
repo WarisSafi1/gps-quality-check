@@ -2,6 +2,8 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 from pandas.errors import EmptyDataError
+from shapely.geometry import Point, Polygon
+from scipy.spatial import ConvexHull
 
 st.set_page_config(page_title="GPS Quality Check", layout="wide")
 
@@ -39,28 +41,36 @@ def is_valid_coord(lat, lon):
         (-90 <= lat <= 90) and (-180 <= lon <= 180)
     )
 
-def get_gps_location_name(df):
-    """Return GPS coordinates as name"""
-    names = []
-    for idx, row in df.iterrows():
-        lat = row["Geopoint1-Latitude"]
-        lon = row["Geopoint1-Longitude"]
-        if is_valid_coord(lat, lon):
-            names.append(f"{lat:.6f}, {lon:.6f}")  # precise to 6 decimals
-        else:
-            names.append("INVALID")
-    return names
+def check_gps_text_match(df, level):
+    """Compare GPS to text area based on selected level"""
+    df["GPS_Text_Match"] = False  # default False
 
-def check_gps_quality(df, gps_names):
-    issues = []
-    for idx, r in df.iterrows():
-        issue = []
-        if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]):
-            issue.append("INVALID")
-        issues.append(",".join(issue) if issue else "NONE")
-    df["GPS_Issue_Reasons"] = issues
-    df["GPS_Accurate"] = df["GPS_Issue_Reasons"] == "NONE"
-    df["GPS_Location_Name"] = gps_names
+    # Group points by text level
+    for name, subset in df.groupby(level):
+        # Only valid coordinates
+        valid_coords = subset[
+            subset.apply(lambda r: is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]), axis=1)
+        ][["Geopoint1-Latitude", "Geopoint1-Longitude"]].values
+
+        if len(valid_coords) < 3:
+            # Not enough points to build polygon, consider all inside as True
+            df.loc[subset.index, "GPS_Text_Match"] = True
+            continue
+
+        # Build convex hull polygon
+        hull = ConvexHull(valid_coords)
+        polygon_points = valid_coords[hull.vertices]
+        polygon = Polygon([(lat, lon) for lat, lon in polygon_points])
+
+        # Check each point
+        for idx in subset.index:
+            lat = df.loc[idx, "Geopoint1-Latitude"]
+            lon = df.loc[idx, "Geopoint1-Longitude"]
+            if is_valid_coord(lat, lon):
+                df.loc[idx, "GPS_Text_Match"] = polygon.contains(Point(lat, lon))
+            else:
+                df.loc[idx, "GPS_Text_Match"] = False
+
     return df
 
 # =====================================================================
@@ -82,9 +92,8 @@ if uploaded_file is not None:
     df["Geopoint1-Latitude"] = pd.to_numeric(df["Geopoint1-Latitude"], errors="coerce")
     df["Geopoint1-Longitude"] = pd.to_numeric(df["Geopoint1-Longitude"], errors="coerce")
 
-    with st.spinner("Processing GPS data…"):
-        gps_names = get_gps_location_name(df)
-        df = check_gps_quality(df, gps_names)
+    with st.spinner("Processing GPS vs text…"):
+        df = check_gps_text_match(df, compare_level)
 
     st.success("Processing complete")
     st.dataframe(df.head(20))
