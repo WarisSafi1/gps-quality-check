@@ -1,7 +1,8 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-from shapely.geometry import Point, Polygon
+from geopy.geocoders import Nominatim
+from geopy.extra.rate_limiter import RateLimiter
 from pandas.errors import EmptyDataError
 
 st.set_page_config(page_title="GPS Quality Check", layout="wide")
@@ -10,20 +11,12 @@ st.set_page_config(page_title="GPS Quality Check", layout="wide")
 # SIDEBAR
 # =====================================================================
 st.sidebar.header("Parameters")
-
-compare_level = st.sidebar.selectbox(
-    "Select GPS comparison level",
-    ["Province", "District", "Village"]
-)
-
-near_distance_threshold = st.sidebar.number_input(
-    "Near distance threshold (m)", value=15, step=1
-)
+reverse_lookup = st.sidebar.checkbox("Fetch GPS location names (slow)", value=True)
 
 # =====================================================================
 # TITLE
 # =====================================================================
-st.title("GPS Quality Check & Text–GPS Consistency")
+st.title("GPS Quality Check & GPS Location Name")
 
 # =====================================================================
 # FILE UPLOAD
@@ -40,23 +33,12 @@ def is_valid_coord(lat, lon):
         (-90 <= lat <= 90) and (-180 <= lon <= 180)
     )
 
-def build_polygons(df, level):
-    """Build polygons for each area based on GPS points"""
-    polygons = {}
-    for name, group in df.groupby(level):
-        pts = [
-            (lon, lat)  # shapely expects (x=lon, y=lat)
-            for lat, lon in zip(group["Geopoint1-Latitude"], group["Geopoint1-Longitude"])
-            if is_valid_coord(lat, lon)
-        ]
-        polygons[name] = Polygon(pts) if len(pts) >= 3 else None
-    return polygons
+def fetch_location_names(df):
+    """Use Nominatim to reverse geocode GPS coordinates"""
+    geolocator = Nominatim(user_agent="streamlit_gps_app")
+    geocode = RateLimiter(geolocator.reverse, min_delay_seconds=1)  # avoid rate limits
 
-def get_gps_location_name(df, level):
-    """Determine GPS_Location_Name for each point"""
-    polygons = build_polygons(df, level)
     gps_names = []
-
     for idx, row in df.iterrows():
         lat = row["Geopoint1-Latitude"]
         lon = row["Geopoint1-Longitude"]
@@ -65,31 +47,16 @@ def get_gps_location_name(df, level):
             gps_names.append("INVALID")
             continue
 
-        pt = Point(lon, lat)
-        area_poly = polygons.get(row[level])
-
-        if area_poly is None:
-            gps_names.append("OUTSIDE")
-        elif area_poly.contains(pt):
-            gps_names.append(row[level])
-        else:
-            gps_names.append("OUTSIDE")
+        try:
+            location = geocode((lat, lon), language="en")
+            if location is None:
+                gps_names.append("UNKNOWN")
+            else:
+                gps_names.append(location.address)
+        except:
+            gps_names.append("ERROR")
 
     return gps_names
-
-def check_gps_quality(df, gps_names):
-    issues = []
-    for idx, r in df.iterrows():
-        issue = []
-        if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]):
-            issue.append("INVALID")
-        if gps_names[idx] == "OUTSIDE":
-            issue.append("TEXT_GPS_MISMATCH")
-        issues.append(",".join(issue) if issue else "NONE")
-    df["GPS_Issue_Reasons"] = issues
-    df["GPS_Accurate"] = df["GPS_Issue_Reasons"] == "NONE"
-    df["GPS_Location_Name"] = gps_names
-    return df
 
 # =====================================================================
 # MAIN
@@ -110,9 +77,11 @@ if uploaded_file is not None:
     df["Geopoint1-Latitude"] = pd.to_numeric(df["Geopoint1-Latitude"], errors="coerce")
     df["Geopoint1-Longitude"] = pd.to_numeric(df["Geopoint1-Longitude"], errors="coerce")
 
-    with st.spinner("Processing GPS data…"):
-        gps_names = get_gps_location_name(df, compare_level)
-        df = check_gps_quality(df, gps_names)
+    if reverse_lookup:
+        with st.spinner("Fetching GPS location names… this can take time for many rows"):
+            df["GPS_Location_Name"] = fetch_location_names(df)
+    else:
+        df["GPS_Location_Name"] = "Not fetched"
 
     st.success("Processing complete")
     st.dataframe(df.head(20))
