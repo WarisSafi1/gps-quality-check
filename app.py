@@ -9,7 +9,7 @@ from pandas.errors import EmptyDataError
 st.set_page_config(page_title="GPS Quality Check", layout="wide")
 
 # =====================================================================
-# SIDEBAR PARAMETERS
+# SIDEBAR
 # =====================================================================
 st.sidebar.header("Parameters")
 
@@ -36,37 +36,43 @@ outlier_threshold = st.sidebar.number_input(
 # =====================================================================
 st.title("GPS Quality Check & Text–GPS Consistency")
 
-st.markdown("""
-This tool checks:
-- Invalid GPS points  
-- Duplicate / near points  
-- Outliers within villages  
-- Dense GPS clusters  
-- Inter-village GPS conflicts  
-- **Province / District / Village text vs GPS consistency**
-""")
-
 # =====================================================================
 # FILE UPLOAD
 # =====================================================================
 uploaded_file = st.file_uploader("Upload CSV file", type=["csv"])
 
 # =====================================================================
+# GPS SANITY CHECK
+# =====================================================================
+def is_valid_coord(lat, lon):
+    if pd.isna(lat) or pd.isna(lon):
+        return False
+    if not np.isfinite(lat) or not np.isfinite(lon):
+        return False
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return False
+    return True
+
+# =====================================================================
 # HELPER FUNCTIONS
 # =====================================================================
 def calculate_distance_matrix(df):
-    coords = df[['Geopoint1-Latitude', 'Geopoint1-Longitude']].values
+    coords = df[["Geopoint1-Latitude", "Geopoint1-Longitude"]].values
     n = len(coords)
     dist = np.full((n, n), np.nan)
 
     for i in range(n):
         for j in range(i + 1, n):
-            try:
-                d = geodesic(coords[i], coords[j]).meters
-                dist[i, j] = d
-                dist[j, i] = d
-            except:
-                pass
+            lat1, lon1 = coords[i]
+            lat2, lon2 = coords[j]
+
+            if not (is_valid_coord(lat1, lon1) and is_valid_coord(lat2, lon2)):
+                continue
+
+            dist_ij = geodesic((lat1, lon1), (lat2, lon2)).meters
+            dist[i, j] = dist_ij
+            dist[j, i] = dist_ij
+
     return dist
 
 
@@ -74,13 +80,13 @@ def find_nearest_points(df, distance_matrix):
     nearest_dist, nearest_idx = [], []
 
     for i in range(len(df)):
-        vals = [
+        valid = [
             distance_matrix[i, j]
             for j in range(len(df))
             if j != i and not np.isnan(distance_matrix[i, j])
         ]
 
-        if vals:
+        if valid:
             idx = np.nanargmin([
                 distance_matrix[i, j] if j != i else np.inf
                 for j in range(len(df))
@@ -96,29 +102,45 @@ def find_nearest_points(df, distance_matrix):
 
 def detect_outliers_within_village(df):
     df["Is_Outlier"] = False
-    df["Distance_To_Village_Center_m"] = 0.0
+    df["Distance_To_Village_Center_m"] = np.nan
 
     for village in df["Village"].unique():
         subset = df[df["Village"] == village]
-        if len(subset) < 3:
+
+        valid_subset = subset[
+            subset.apply(
+                lambda r: is_valid_coord(
+                    r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]
+                ),
+                axis=1
+            )
+        ]
+
+        if len(valid_subset) < 3:
             continue
 
-        center_lat = subset["Geopoint1-Latitude"].median()
-        center_lon = subset["Geopoint1-Longitude"].median()
+        center_lat = valid_subset["Geopoint1-Latitude"].median()
+        center_lon = valid_subset["Geopoint1-Longitude"].median()
 
         distances = []
-        for idx, r in subset.iterrows():
+
+        for idx, r in valid_subset.iterrows():
             d = geodesic(
                 (center_lat, center_lon),
                 (r["Geopoint1-Latitude"], r["Geopoint1-Longitude"])
             ).meters
+
             distances.append(d)
             df.loc[idx, "Distance_To_Village_Center_m"] = d
 
         q1, q3 = np.percentile(distances, [25, 75])
-        upper = q3 + outlier_threshold * (q3 - q1)
+        iqr = q3 - q1
+        upper = q3 + outlier_threshold * iqr
 
-        df.loc[subset.index[np.array(distances) > upper], "Is_Outlier"] = True
+        df.loc[
+            valid_subset.index[np.array(distances) > upper],
+            "Is_Outlier"
+        ] = True
 
     return df
 
@@ -127,7 +149,15 @@ def detect_clusters(df):
     df["Is_In_Cluster"] = False
     df["Cluster_ID"] = -1
 
-    coords = df[["Geopoint1-Latitude", "Geopoint1-Longitude"]].dropna()
+    coords = df[
+        df.apply(
+            lambda r: is_valid_coord(
+                r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]
+            ),
+            axis=1
+        )
+    ][["Geopoint1-Latitude", "Geopoint1-Longitude"]]
+
     if coords.empty:
         return df
 
@@ -152,9 +182,11 @@ def detect_village_conflicts(df, distance_matrix):
 
     for i in range(len(df)):
         for j in range(i + 1, len(df)):
+            if np.isnan(distance_matrix[i, j]):
+                continue
+
             if (
-                not np.isnan(distance_matrix[i, j])
-                and distance_matrix[i, j] <= near_distance_threshold
+                distance_matrix[i, j] <= near_distance_threshold
                 and df.iloc[i]["Village"] != df.iloc[j]["Village"]
             ):
                 df.loc[df.index[i], [
@@ -176,58 +208,58 @@ def detect_village_conflicts(df, distance_matrix):
                     df.iloc[i]["KEY"],
                     distance_matrix[i, j]
                 ]
+
     return df
 
 
 def build_polygons(df, level):
     polygons = {}
+
     for name, subset in df.groupby(level):
         pts = [
             (r["Geopoint1-Latitude"], r["Geopoint1-Longitude"])
             for _, r in subset.iterrows()
-            if not pd.isna(r["Geopoint1-Latitude"])
+            if is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"])
         ]
+
         polygons[name] = (
             Polygon([(lon, lat) for lat, lon in pts])
             if len(pts) >= 3 else None
         )
+
     return polygons
 
 
 def text_gps_check(df, level):
     df["GPS_Text_Match_Level"] = level
     df["GPS_Text_Match_Result"] = "UNKNOWN"
-    df["GPS_Text_Match_Description"] = ""
 
     polygons = build_polygons(df, level)
 
     for idx, r in df.iterrows():
-        poly = polygons.get(r[level])
+        if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]):
+            continue
 
+        poly = polygons.get(r[level])
         if poly is None:
-            df.loc[idx, "GPS_Text_Match_Result"] = "NOT CHECKED"
-            df.loc[idx, "GPS_Text_Match_Description"] = "Insufficient points"
             continue
 
         pt = Point(r["Geopoint1-Longitude"], r["Geopoint1-Latitude"])
-        if poly.contains(pt):
-            df.loc[idx, "GPS_Text_Match_Result"] = "MATCH"
-        else:
-            df.loc[idx, "GPS_Text_Match_Result"] = "MISMATCH"
-            df.loc[idx, "GPS_Text_Match_Description"] = "GPS outside text area"
+        df.loc[idx, "GPS_Text_Match_Result"] = (
+            "MATCH" if poly.contains(pt) else "MISMATCH"
+        )
 
     return df
 
 
 def check_gps_quality(df):
-    reasons, descs = [], []
+    reasons = []
 
     for _, r in df.iterrows():
-        issue, desc = [], []
+        issue = []
 
-        if pd.isna(r["Geopoint1-Latitude"]) or r["Geopoint1-Latitude"] == 0:
+        if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]):
             issue.append("INVALID")
-            desc.append("Missing or zero GPS")
 
         if r["Nearest_Point_Distance_m"] <= near_distance_threshold:
             issue.append("DUPLICATE")
@@ -241,27 +273,20 @@ def check_gps_quality(df):
         if not pd.isna(r.get("Conflict_Village_Distance_m")):
             issue.append("CONFLICT")
 
-        if r["GPS_Text_Match_Result"] == "MISMATCH":
+        if r.get("GPS_Text_Match_Result") == "MISMATCH":
             issue.append("TEXT_GPS_MISMATCH")
 
         reasons.append(",".join(issue) if issue else "NONE")
-        descs.append("; ".join(desc) if desc else "No issues")
 
     df["GPS_Issue_Reasons"] = reasons
-    df["GPS_Issue_Description"] = descs
     df["GPS_Accurate"] = df["GPS_Issue_Reasons"] == "NONE"
 
     return df
 
-
 # =====================================================================
-# MAIN PROCESS
+# MAIN
 # =====================================================================
 if uploaded_file is not None:
-
-    if uploaded_file.size == 0:
-        st.error("Uploaded file is empty.")
-        st.stop()
 
     try:
         uploaded_file.seek(0)
@@ -273,23 +298,17 @@ if uploaded_file is not None:
         st.error("CSV has no readable data.")
         st.stop()
 
-    required = [
-        "Province", "District", "Village",
-        "Geopoint1-Latitude", "Geopoint1-Longitude", "KEY"
-    ]
-
-    missing = [c for c in required if c not in df.columns]
-    if missing:
-        st.error("Missing columns: " + ", ".join(missing))
-        st.stop()
+    # Force numeric GPS
+    df["Geopoint1-Latitude"] = pd.to_numeric(df["Geopoint1-Latitude"], errors="coerce")
+    df["Geopoint1-Longitude"] = pd.to_numeric(df["Geopoint1-Longitude"], errors="coerce")
 
     with st.spinner("Processing GPS data…"):
         dist_matrix = calculate_distance_matrix(df)
-        nearest_dist, nearest_idx = find_nearest_points(df, dist_matrix)
+        near_d, near_i = find_nearest_points(df, dist_matrix)
 
-        df["Nearest_Point_Distance_m"] = nearest_dist
+        df["Nearest_Point_Distance_m"] = near_d
         df["Nearest_Point_KEY"] = [
-            df.iloc[i]["KEY"] if i != -1 else "" for i in nearest_idx
+            df.iloc[i]["KEY"] if i != -1 else "" for i in near_i
         ]
 
         df = detect_outliers_within_village(df)
@@ -298,11 +317,7 @@ if uploaded_file is not None:
         df = text_gps_check(df, compare_level)
         df = check_gps_quality(df)
 
-    st.success(f"Loaded and processed {len(df)} records")
-
-    st.metric("Accurate GPS", int(df["GPS_Accurate"].sum()))
-    st.metric("Text–GPS Mismatch", int((df["GPS_Text_Match_Result"] == "MISMATCH").sum()))
-
+    st.success("Processing complete")
     st.dataframe(df.head(20))
 
     st.download_button(
@@ -313,4 +328,4 @@ if uploaded_file is not None:
     )
 
 else:
-    st.info("Upload a CSV file to start")
+    st.info("Upload a CSV to start")
