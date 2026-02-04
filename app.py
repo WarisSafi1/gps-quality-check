@@ -230,13 +230,10 @@ def build_polygons(df, level):
     return polygons
 
 
-# =====================================================================
-# TEXT VS GPS CHECK + GPS LOCATION NAME
-# =====================================================================
 def text_gps_check(df, level):
     df["GPS_Text_Match_Level"] = level
     df["GPS_Text_Match_Result"] = "UNKNOWN"
-    df["GPS_Location_Name"] = "UNKNOWN"  # <- NEW COLUMN
+    df["GPS_Location_Name"] = ""  # <-- New column
 
     polygons = build_polygons(df, level)
 
@@ -245,20 +242,17 @@ def text_gps_check(df, level):
             continue
 
         pt = Point(r["Geopoint1-Longitude"], r["Geopoint1-Latitude"])
-
-        match_found = False
-        for area_name, poly in polygons.items():
-            if poly is None:
-                continue
-            if poly.contains(pt):
-                df.loc[idx, "GPS_Location_Name"] = area_name
-                match_found = True
+        matched_name = None
+        for name, poly in polygons.items():
+            if poly is not None and poly.contains(pt):
+                matched_name = name
                 break
 
-        if match_found:
-            df.loc[idx, "GPS_Text_Match_Result"] = "MATCH" if r[level]==df.loc[idx,"GPS_Location_Name"] else "MISMATCH"
-        else:
-            df.loc[idx, "GPS_Text_Match_Result"] = "OUTSIDE"
+        df.loc[idx, "GPS_Location_Name"] = matched_name if matched_name else "OUTSIDE"
+
+        df.loc[idx, "GPS_Text_Match_Result"] = (
+            "MATCH" if matched_name == r[level] else "MISMATCH"
+        )
 
     return df
 
@@ -286,8 +280,6 @@ def check_gps_quality(df):
 
         if r.get("GPS_Text_Match_Result") == "MISMATCH":
             issue.append("TEXT_GPS_MISMATCH")
-        if r.get("GPS_Text_Match_Result") == "OUTSIDE":
-            issue.append("TEXT_GPS_OUTSIDE")
 
         reasons.append(",".join(issue) if issue else "NONE")
 
