@@ -39,15 +39,17 @@ def is_valid_coord(lat, lon):
         (-90 <= lat <= 90) and (-180 <= lon <= 180)
     )
 
-def get_gps_location_name(df, level):
-    """Simply return the name from the CSV for each GPS point"""
-    gps_names = []
+def get_gps_location_name(df):
+    """Return GPS coordinates as name"""
+    names = []
     for idx, row in df.iterrows():
-        if is_valid_coord(row["Geopoint1-Latitude"], row["Geopoint1-Longitude"]):
-            gps_names.append(row[level])
+        lat = row["Geopoint1-Latitude"]
+        lon = row["Geopoint1-Longitude"]
+        if is_valid_coord(lat, lon):
+            names.append(f"{lat:.6f}, {lon:.6f}")  # precise to 6 decimals
         else:
-            gps_names.append("INVALID")
-    return gps_names
+            names.append("INVALID")
+    return names
 
 def check_gps_quality(df, gps_names):
     issues = []
@@ -81,7 +83,7 @@ if uploaded_file is not None:
     df["Geopoint1-Longitude"] = pd.to_numeric(df["Geopoint1-Longitude"], errors="coerce")
 
     with st.spinner("Processing GPS data…"):
-        gps_names = get_gps_location_name(df, compare_level)
+        gps_names = get_gps_location_name(df)
         df = check_gps_quality(df, gps_names)
 
     st.success("Processing complete")
