@@ -1,8 +1,8 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-from geopy.distance import geodesic
 from shapely.geometry import Point, Polygon
+import geopandas as gpd
 from pandas.errors import EmptyDataError
 
 st.set_page_config(page_title="GPS Quality Check", layout="wide")
@@ -32,76 +32,59 @@ st.title("GPS Quality Check & Text–GPS Consistency")
 uploaded_file = st.file_uploader("Upload CSV file", type=["csv"])
 
 # =====================================================================
-# GPS SANITY CHECK
+# HELPER FUNCTIONS
 # =====================================================================
 def is_valid_coord(lat, lon):
-    if pd.isna(lat) or pd.isna(lon):
-        return False
-    if not np.isfinite(lat) or not np.isfinite(lon):
-        return False
-    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-        return False
-    return True
+    return (
+        pd.notna(lat) and pd.notna(lon) and
+        np.isfinite(lat) and np.isfinite(lon) and
+        (-90 <= lat <= 90) and (-180 <= lon <= 180)
+    )
 
-# =====================================================================
-# POLYGON BUILDER & GPS LOCATION NAME
-# =====================================================================
 def build_polygons(df, level):
     polygons = {}
-    names = {}
-    for name, subset in df.groupby(level):
+    for name, group in df.groupby(level):
         pts = [
-            (r["Geopoint1-Latitude"], r["Geopoint1-Longitude"])
-            for _, r in subset.iterrows()
-            if is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"])
+            (lon, lat)  # shapely expects (x=lon, y=lat)
+            for lat, lon in zip(group["Geopoint1-Latitude"], group["Geopoint1-Longitude"])
+            if is_valid_coord(lat, lon)
         ]
         if len(pts) >= 3:
-            polygons[name] = Polygon([(lon, lat) for lat, lon in pts])
+            polygons[name] = Polygon(pts)
         else:
             polygons[name] = None
-        names[name] = name
-    return polygons, names
+    return polygons
 
 def get_gps_location_name(df, level):
-    polygons, names = build_polygons(df, level)
-    gps_names = []
+    polygons = build_polygons(df, level)
 
-    for idx, r in df.iterrows():
-        if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]):
+    # Convert points to GeoSeries for fast vectorized contains check
+    points = gpd.GeoSeries([Point(lon, lat) if is_valid_coord(lat, lon) else None
+                             for lat, lon in zip(df["Geopoint1-Latitude"], df["Geopoint1-Longitude"])])
+
+    gps_names = []
+    for pt, row_level in zip(points, df[level]):
+        if pt is None:
             gps_names.append("INVALID")
             continue
-
-        pt = Point(r["Geopoint1-Longitude"], r["Geopoint1-Latitude"])
-        found_name = "OUTSIDE"
-
-        for area_name, poly in polygons.items():
-            if poly is not None and poly.contains(pt):
-                found_name = names[area_name]
-                break
-
-        gps_names.append(found_name)
-
+        poly = polygons.get(row_level)
+        if poly is None:
+            gps_names.append("OUTSIDE")
+        elif poly.contains(pt):
+            gps_names.append(row_level)
+        else:
+            gps_names.append("OUTSIDE")
     return gps_names
 
-# =====================================================================
-# GPS QUALITY CHECK
-# =====================================================================
 def check_gps_quality(df, gps_names):
     issues = []
     for idx, r in df.iterrows():
         issue = []
-
         if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]):
             issue.append("INVALID")
-
-        # DUPLICATE check placeholder (distance calculations removed for speed)
-        # You can add near-distance calculation here if needed
-
         if gps_names[idx] == "OUTSIDE":
             issue.append("TEXT_GPS_MISMATCH")
-
         issues.append(",".join(issue) if issue else "NONE")
-
     df["GPS_Issue_Reasons"] = issues
     df["GPS_Accurate"] = df["GPS_Issue_Reasons"] == "NONE"
     df["GPS_Location_Name"] = gps_names
