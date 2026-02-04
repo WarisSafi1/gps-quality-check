@@ -1,8 +1,6 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-from geopy.geocoders import Nominatim
-from geopy.extra.rate_limiter import RateLimiter
 from pandas.errors import EmptyDataError
 
 st.set_page_config(page_title="GPS Quality Check", layout="wide")
@@ -11,12 +9,20 @@ st.set_page_config(page_title="GPS Quality Check", layout="wide")
 # SIDEBAR
 # =====================================================================
 st.sidebar.header("Parameters")
-reverse_lookup = st.sidebar.checkbox("Fetch GPS location names (slow)", value=True)
+
+compare_level = st.sidebar.selectbox(
+    "Select GPS comparison level",
+    ["Province", "District", "Village"]
+)
+
+near_distance_threshold = st.sidebar.number_input(
+    "Near distance threshold (m)", value=15, step=1
+)
 
 # =====================================================================
 # TITLE
 # =====================================================================
-st.title("GPS Quality Check & GPS Location Name")
+st.title("GPS Quality Check & Text–GPS Consistency")
 
 # =====================================================================
 # FILE UPLOAD
@@ -33,30 +39,27 @@ def is_valid_coord(lat, lon):
         (-90 <= lat <= 90) and (-180 <= lon <= 180)
     )
 
-def fetch_location_names(df):
-    """Use Nominatim to reverse geocode GPS coordinates"""
-    geolocator = Nominatim(user_agent="streamlit_gps_app")
-    geocode = RateLimiter(geolocator.reverse, min_delay_seconds=1)  # avoid rate limits
-
+def get_gps_location_name(df, level):
+    """Simply return the name from the CSV for each GPS point"""
     gps_names = []
     for idx, row in df.iterrows():
-        lat = row["Geopoint1-Latitude"]
-        lon = row["Geopoint1-Longitude"]
-
-        if not is_valid_coord(lat, lon):
+        if is_valid_coord(row["Geopoint1-Latitude"], row["Geopoint1-Longitude"]):
+            gps_names.append(row[level])
+        else:
             gps_names.append("INVALID")
-            continue
-
-        try:
-            location = geocode((lat, lon), language="en")
-            if location is None:
-                gps_names.append("UNKNOWN")
-            else:
-                gps_names.append(location.address)
-        except:
-            gps_names.append("ERROR")
-
     return gps_names
+
+def check_gps_quality(df, gps_names):
+    issues = []
+    for idx, r in df.iterrows():
+        issue = []
+        if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]):
+            issue.append("INVALID")
+        issues.append(",".join(issue) if issue else "NONE")
+    df["GPS_Issue_Reasons"] = issues
+    df["GPS_Accurate"] = df["GPS_Issue_Reasons"] == "NONE"
+    df["GPS_Location_Name"] = gps_names
+    return df
 
 # =====================================================================
 # MAIN
@@ -77,11 +80,9 @@ if uploaded_file is not None:
     df["Geopoint1-Latitude"] = pd.to_numeric(df["Geopoint1-Latitude"], errors="coerce")
     df["Geopoint1-Longitude"] = pd.to_numeric(df["Geopoint1-Longitude"], errors="coerce")
 
-    if reverse_lookup:
-        with st.spinner("Fetching GPS location names… this can take time for many rows"):
-            df["GPS_Location_Name"] = fetch_location_names(df)
-    else:
-        df["GPS_Location_Name"] = "Not fetched"
+    with st.spinner("Processing GPS data…"):
+        gps_names = get_gps_location_name(df, compare_level)
+        df = check_gps_quality(df, gps_names)
 
     st.success("Processing complete")
     st.dataframe(df.head(20))
