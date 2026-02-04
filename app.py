@@ -2,8 +2,8 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 from pandas.errors import EmptyDataError
-from shapely.geometry import Point, Polygon
-from scipy.spatial import ConvexHull
+from geopy.geocoders import Nominatim
+from geopy.extra.rate_limiter import RateLimiter
 
 st.set_page_config(page_title="GPS Quality Check", layout="wide")
 
@@ -41,36 +41,53 @@ def is_valid_coord(lat, lon):
         (-90 <= lat <= 90) and (-180 <= lon <= 180)
     )
 
-def check_gps_text_match(df, level):
-    """Compare GPS to text area based on selected level"""
-    df["GPS_Text_Match"] = False  # default False
+# Initialize geocoder
+geolocator = Nominatim(user_agent="gps_quality_app")
+geocode = RateLimiter(geolocator.reverse, min_delay_seconds=1)
 
-    # Group points by text level
-    for name, subset in df.groupby(level):
-        # Only valid coordinates
-        valid_coords = subset[
-            subset.apply(lambda r: is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]), axis=1)
-        ][["Geopoint1-Latitude", "Geopoint1-Longitude"]].values
+# Cache reverse geocoding to avoid repeated requests
+@st.cache_data
+def reverse_geocode(lat, lon):
+    try:
+        location = geocode((lat, lon), language="en")
+        if location:
+            return location.address
+        else:
+            return "UNKNOWN"
+    except:
+        return "UNKNOWN"
 
-        if len(valid_coords) < 3:
-            # Not enough points to build polygon, consider all inside as True
-            df.loc[subset.index, "GPS_Text_Match"] = True
-            continue
+def get_gps_location_name(df):
+    """Return human-readable place names for each GPS point"""
+    names = []
+    for idx, row in df.iterrows():
+        lat = row["Geopoint1-Latitude"]
+        lon = row["Geopoint1-Longitude"]
+        if is_valid_coord(lat, lon):
+            names.append(reverse_geocode(lat, lon))
+        else:
+            names.append("INVALID")
+    return names
 
-        # Build convex hull polygon
-        hull = ConvexHull(valid_coords)
-        polygon_points = valid_coords[hull.vertices]
-        polygon = Polygon([(lat, lon) for lat, lon in polygon_points])
+def check_gps_quality(df, gps_names):
+    """Add GPS_Location_Name and simple accuracy check"""
+    df["GPS_Location_Name"] = gps_names
+    df["GPS_Issue_Reasons"] = df.apply(
+        lambda r: "INVALID" if not is_valid_coord(r["Geopoint1-Latitude"], r["Geopoint1-Longitude"]) else "NONE",
+        axis=1
+    )
+    df["GPS_Accurate"] = df["GPS_Issue_Reasons"] == "NONE"
+    return df
 
-        # Check each point
-        for idx in subset.index:
-            lat = df.loc[idx, "Geopoint1-Latitude"]
-            lon = df.loc[idx, "Geopoint1-Longitude"]
-            if is_valid_coord(lat, lon):
-                df.loc[idx, "GPS_Text_Match"] = polygon.contains(Point(lat, lon))
-            else:
-                df.loc[idx, "GPS_Text_Match"] = False
-
+def compare_text_with_gps(df, compare_column="Province"):
+    """Compare selected text column with GPS_Location_Name"""
+    match_list = []
+    for idx, row in df.iterrows():
+        gps_name = row["GPS_Location_Name"].lower() if pd.notna(row["GPS_Location_Name"]) else ""
+        text_value = str(row[compare_column]).lower() if pd.notna(row[compare_column]) else ""
+        # TRUE if the GPS place name contains the text value
+        match_list.append(text_value in gps_name)
+    df["GPS_Text_Match"] = match_list
     return df
 
 # =====================================================================
@@ -92,8 +109,13 @@ if uploaded_file is not None:
     df["Geopoint1-Latitude"] = pd.to_numeric(df["Geopoint1-Latitude"], errors="coerce")
     df["Geopoint1-Longitude"] = pd.to_numeric(df["Geopoint1-Longitude"], errors="coerce")
 
-    with st.spinner("Processing GPS vs text…"):
-        df = check_gps_text_match(df, compare_level)
+    with st.spinner("Processing GPS data… This may take a few seconds per row…"):
+        # Step 1: Get GPS names from coordinates
+        gps_names = get_gps_location_name(df)
+        df = check_gps_quality(df, gps_names)
+
+        # Step 2: Compare selected text column with GPS name
+        df = compare_text_with_gps(df, compare_level)
 
     st.success("Processing complete")
     st.dataframe(df.head(20))
