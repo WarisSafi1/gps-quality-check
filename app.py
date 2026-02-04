@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 from shapely.geometry import Point, Polygon
-import geopandas as gpd
 from pandas.errors import EmptyDataError
 
 st.set_page_config(page_title="GPS Quality Check", layout="wide")
@@ -42,6 +41,7 @@ def is_valid_coord(lat, lon):
     )
 
 def build_polygons(df, level):
+    """Build polygons for each area based on GPS points"""
     polygons = {}
     for name, group in df.groupby(level):
         pts = [
@@ -49,31 +49,32 @@ def build_polygons(df, level):
             for lat, lon in zip(group["Geopoint1-Latitude"], group["Geopoint1-Longitude"])
             if is_valid_coord(lat, lon)
         ]
-        if len(pts) >= 3:
-            polygons[name] = Polygon(pts)
-        else:
-            polygons[name] = None
+        polygons[name] = Polygon(pts) if len(pts) >= 3 else None
     return polygons
 
 def get_gps_location_name(df, level):
+    """Determine GPS_Location_Name for each point"""
     polygons = build_polygons(df, level)
-
-    # Convert points to GeoSeries for fast vectorized contains check
-    points = gpd.GeoSeries([Point(lon, lat) if is_valid_coord(lat, lon) else None
-                             for lat, lon in zip(df["Geopoint1-Latitude"], df["Geopoint1-Longitude"])])
-
     gps_names = []
-    for pt, row_level in zip(points, df[level]):
-        if pt is None:
+
+    for idx, row in df.iterrows():
+        lat = row["Geopoint1-Latitude"]
+        lon = row["Geopoint1-Longitude"]
+
+        if not is_valid_coord(lat, lon):
             gps_names.append("INVALID")
             continue
-        poly = polygons.get(row_level)
-        if poly is None:
+
+        pt = Point(lon, lat)
+        area_poly = polygons.get(row[level])
+
+        if area_poly is None:
             gps_names.append("OUTSIDE")
-        elif poly.contains(pt):
-            gps_names.append(row_level)
+        elif area_poly.contains(pt):
+            gps_names.append(row[level])
         else:
             gps_names.append("OUTSIDE")
+
     return gps_names
 
 def check_gps_quality(df, gps_names):
