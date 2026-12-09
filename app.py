@@ -1,559 +1,407 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-from geopy.geocoders import Nominatim
-from sklearn.cluster import DBSCAN
-from sklearn.neighbors import NearestNeighbors
-import time
-import chardet
+"""Core GPS quality checks. No Streamlit imports so the logic stays testable.
+
+All distances are great-circle metres. Points are projected onto the unit
+sphere (x, y, z) so a KD-tree can answer neighbour queries exactly and fast,
+then chord lengths are converted back to metres.
+"""
+from __future__ import annotations
+
 import re
+import unicodedata
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 
-st.set_page_config(page_title="GPS Quality Check", layout="wide")
+import numpy as np
+import pandas as pd
+from scipy.spatial import cKDTree
+from sklearn.cluster import DBSCAN
 
-# ---------------- Sidebar Parameters ----------------
-st.sidebar.header("Parameters")
+EARTH_RADIUS_M = 6_371_000.0
 
-near_distance_threshold = st.sidebar.number_input(
-    "Near distance threshold (m) for rules 1 & 3", value=15, step=1
-)
-cluster_radius = st.sidebar.number_input(
-    "Radius (m) for detecting dense clusters", value=50, step=1
-)
-min_points_in_cluster = st.sidebar.number_input(
-    "Minimum points within cluster radius to flag cluster", value=10, step=1
-)
-outlier_threshold = st.sidebar.number_input(
-    "Outlier threshold (IQR multiplier)", value=1.5, step=0.1
-)
+# Generic words that differ between data sources and hide real name matches.
+_GENERIC_WORDS = {
+    "province", "district", "city", "county", "state", "governorate",
+    "municipality", "region", "prefecture", "department", "of", "the",
+}
 
-st.sidebar.header("Administrative Comparison")
-similarity_threshold = st.sidebar.slider(
-    "Name similarity threshold (%)", 70, 100, 85, 5,
-    help="Minimum similarity percentage between provided and GPS-derived names"
-)
-enable_reverse_geocoding = st.sidebar.checkbox(
-    "Enable GPS-based administrative lookup", value=True,
-    help="This uses OpenStreetMap to get province/district from coordinates"
-)
-cache_results = st.sidebar.checkbox(
-    "Cache GPS lookup results", value=True,
-    help="Faster processing for repeated coordinates"
-)
-request_delay = st.sidebar.number_input(
-    "Delay between geocoding requests (seconds)", min_value=0.0, value=0.2, step=0.1,
-    help="Lower = faster, but may hit Nominatim rate limits (1 req/s recommended)."
-)
+STATUS_HIGH = "High Match"
+STATUS_PROVINCE_ONLY = "Province Match Only"
+STATUS_LOW = "Low Match"
+STATUS_NOT_FOUND = "GPS Data Not Found"
+STATUS_NOT_CHECKED = "Not Checked"
 
-# ---------------- Caching Setup ----------------
-if 'gps_cache' not in st.session_state:
-    st.session_state.gps_cache = {}
 
-# ---------------- Encoding Detection ----------------
-def detect_encoding(file):
-    raw_data = file.read(10000)
-    file.seek(0)
-    result = chardet.detect(raw_data)
-    return result['encoding']
+@dataclass(frozen=True)
+class GpsParams:
+    near_distance_m: float = 15.0
+    cluster_radius_m: float = 50.0
+    min_cluster_points: int = 10
+    iqr_multiplier: float = 1.5
+    min_village_points: int = 5
 
-def read_csv_with_encoding(uploaded_file):
-    try:
-        encoding = detect_encoding(uploaded_file)
-        try:
-            df = pd.read_csv(uploaded_file, encoding=encoding)
-            st.sidebar.success(f"Detected encoding: {encoding}")
-            return df
-        except:
-            encodings = ['utf-8', 'latin1', 'iso-8859-1', 'cp1252', 'utf-16']
-            for enc in encodings:
-                try:
-                    uploaded_file.seek(0)
-                    df = pd.read_csv(uploaded_file, encoding=enc)
-                    st.sidebar.warning(f"Using fallback encoding: {enc}")
-                    return df
-                except:
-                    continue
-            uploaded_file.seek(0)
-            df = pd.read_csv(uploaded_file, encoding='utf-8', errors='replace')
-            st.sidebar.warning("Using UTF-8 with error replacement")
-            return df
-    except Exception as e:
-        st.error(f"Error reading file: {str(e)}")
-        return None
 
-# ---------------- String Similarity ----------------
-def calculate_similarity(str1, str2):
-    if pd.isna(str1) or pd.isna(str2):
-        return 0
-    str1 = str(str1).lower().strip()
-    str2 = str(str2).lower().strip()
-    if str1 == str2:
-        return 100
-    return SequenceMatcher(None, str1, str2).ratio() * 100
+# ---------------------------------------------------------------- geometry
+def coerce_coordinates(series: pd.Series) -> np.ndarray:
+    """Convert a column to float, accepting text and decimal commas."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+    text = series.astype("string").str.strip().str.replace(",", ".", regex=False)
+    return pd.to_numeric(text, errors="coerce").to_numpy(dtype=float)
 
-# ---------------- Reverse Geocoding ----------------
-@st.cache_data(ttl=3600)
-def reverse_geocode(lat, lon):
-    try:
-        geolocator = Nominatim(user_agent="gps_quality_check", timeout=10)
-        location = geolocator.reverse((lat, lon), exactly_one=True, language='en')
-        if location and location.raw:
-            address = location.raw.get('address', {})
-            province = address.get('state', address.get('province', ''))
-            district = address.get('county', address.get('district', ''))
-            village = address.get('village', address.get('town', address.get('city', '')))
-            return {
-                'gps_province': province if province else "Not Found",
-                'gps_district': district if district else "Not Found",
-                'gps_village': village if village else "Not Found",
-                'full_address': location.address
-            }
-    except Exception as e:
-        st.warning(f"Geocoding failed for ({lat}, {lon}): {str(e)}")
-    return {
-        'gps_province': "Not Found",
-        'gps_district': "Not Found",
-        'gps_village': "Not Found",
-        'full_address': "Not Found"
-    }
 
-def get_gps_administration(lat, lon):
-    if not enable_reverse_geocoding:
-        return {
-            'gps_province': "Not Enabled",
-            'gps_district': "Not Enabled",
-            'gps_village': "Not Enabled",
-            'full_address': "Reverse geocoding disabled"
-        }
-    cache_key = f"{lat:.6f},{lon:.6f}"
-    # Check session cache (per run)
-    if cache_results and cache_key in st.session_state.gps_cache:
-        return st.session_state.gps_cache[cache_key]
-    # Check Streamlit's disk cache
-    result = reverse_geocode(lat, lon)
-    if cache_results:
-        st.session_state.gps_cache[cache_key] = result
-    return result
+def valid_coordinates(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    """True where a point is finite, in range and not on a zero axis."""
+    with np.errstate(invalid="ignore"):
+        return (
+            np.isfinite(lat) & np.isfinite(lon)
+            & (np.abs(lat) <= 90) & (np.abs(lon) <= 180)
+            & (lat != 0) & (lon != 0)
+        )
 
-# ---------------- GPS Quality Functions (Optimised) ----------------
-def find_nearest_points(df, lat, lon):
-    """Return nearest distance and index using KDTree."""
-    valid_mask = ~(np.isnan(lat) | np.isnan(lon) | (lat == 0) | (lon == 0))
-    coords_rad = np.radians(np.column_stack([lat[valid_mask], lon[valid_mask]]))
-    valid_indices = np.where(valid_mask)[0]
-    n = len(df)
-    nearest_dist = np.full(n, np.nan)
-    nearest_idx = np.full(n, -1)
-    if len(coords_rad) < 2:
-        return nearest_dist, nearest_idx
-    nn = NearestNeighbors(n_neighbors=2, metric='haversine', algorithm='ball_tree')
-    nn.fit(coords_rad)
-    distances, indices = nn.kneighbors(coords_rad)
-    distances_m = distances[:, 1] * 6371000
-    nearest_idx_global = valid_indices[indices[:, 1]]
-    nearest_dist[valid_mask] = distances_m
-    nearest_idx[valid_mask] = nearest_idx_global
-    return nearest_dist, nearest_idx
 
-def detect_village_conflicts_kdtree(df, lat, lon, near_threshold):
-    """Detect points from different villages within near_threshold metres."""
-    n = len(df)
-    conflict_key = [''] * n
-    conflict_name = [''] * n
-    conflict_dist = [np.nan] * n
-    valid_mask = ~(np.isnan(lat) | np.isnan(lon) | (lat == 0) | (lon == 0))
-    coords_rad = np.radians(np.column_stack([lat[valid_mask], lon[valid_mask]]))
-    valid_indices = np.where(valid_mask)[0]
-    villages = df['Village'].values
-    if len(coords_rad) < 2:
-        return conflict_key, conflict_name, conflict_dist
-    nn = NearestNeighbors(radius=near_threshold/6371000, metric='haversine', algorithm='ball_tree')
-    nn.fit(coords_rad)
-    neigh_dist, neigh_ind = nn.radius_neighbors(coords_rad, sort_results=True)
-    for i, idx in enumerate(valid_indices):
-        village_i = villages[idx]
-        for j, dist_rad in zip(neigh_ind[i], neigh_dist[i]):
-            if j == i:
-                continue
-            global_j = valid_indices[j]
-            if villages[global_j] != village_i:
-                conflict_key[idx] = df.iloc[global_j]['KEY']
-                conflict_name[idx] = villages[global_j]
-                conflict_dist[idx] = dist_rad * 6371000
-                break
-    return conflict_key, conflict_name, conflict_dist
+def _to_xyz(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    la, lo = np.radians(lat), np.radians(lon)
+    return np.column_stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)])
 
-def detect_outliers_within_village(df):
-    df['Is_Outlier'] = False
-    df['Distance_To_Village_Center_m'] = 0.0
-    for village, group in df.groupby('Village'):
-        if len(group) < 3:
-            continue
-        lat = group['Geopoint1-Latitude'].values
-        lon = group['Geopoint1-Longitude'].values
-        center_lat = np.median(lat)
-        center_lon = np.median(lon)
-        lat_rad = np.radians(lat)
-        lon_rad = np.radians(lon)
-        c_lat = np.radians(center_lat)
-        c_lon = np.radians(center_lon)
-        dlat = lat_rad - c_lat
-        dlon = lon_rad - c_lon
-        a = np.sin(dlat/2)**2 + np.cos(c_lat) * np.cos(lat_rad) * np.sin(dlon/2)**2
-        c = 2 * np.arcsin(np.sqrt(a))
-        distances = 6371000 * c
-        df.loc[group.index, 'Distance_To_Village_Center_m'] = distances
-        q1, q3 = np.percentile(distances, [25, 75])
-        iqr = q3 - q1
-        if iqr > 0:
-            upper_bound = q3 + outlier_threshold * iqr
-            df.loc[group.index[distances > upper_bound], 'Is_Outlier'] = True
-    return df
 
-def detect_clusters(df):
-    df['Is_In_Cluster'] = False
-    df['Cluster_ID'] = -1
-    valid_mask = (~df['Geopoint1-Latitude'].isna() & 
-                   ~df['Geopoint1-Longitude'].isna() &
-                   (df['Geopoint1-Latitude'] != 0) &
-                   (df['Geopoint1-Longitude'] != 0))
-    valid_coords = df.loc[valid_mask, ['Geopoint1-Latitude', 'Geopoint1-Longitude']]
-    if len(valid_coords) < min_points_in_cluster:
-        return df
-    eps_deg = cluster_radius / 111000
-    try:
-        coords_rad = np.radians(valid_coords.values)
-        clustering = DBSCAN(eps=eps_deg, min_samples=min_points_in_cluster, 
-                           metric='haversine').fit(coords_rad)
-        cluster_labels = clustering.labels_
-        valid_indices = valid_coords.index
-        df.loc[valid_indices, 'Cluster_ID'] = cluster_labels
-        df.loc[valid_indices, 'Is_In_Cluster'] = cluster_labels != -1
-    except Exception as e:
-        st.warning(f"Cluster detection skipped: {str(e)}")
-    return df
+def _m_to_chord(metres: float) -> float:
+    return 2.0 * np.sin(metres / (2.0 * EARTH_RADIUS_M))
 
-# ---------------- Administrative Comparison ----------------
-def compare_administrative_data(df):
-    st.subheader("🏛️ Administrative Data Comparison")
-    # Initialise columns (always, even if not processing)
-    df['GPS_Province'] = "Not Checked"
-    df['GPS_District'] = "Not Checked"
-    df['GPS_Village'] = "Not Checked"
-    df['GPS_Full_Address'] = ""
-    df['Admin_Similarity_Province'] = 0.0
-    df['Admin_Similarity_District'] = 0.0
-    df['Admin_Similarity_Village'] = 0.0
-    df['Admin_Match_Status'] = "Not Checked"
 
-    if not enable_reverse_geocoding:
-        st.warning("Reverse geocoding is disabled. Administrative comparison skipped.")
-        return df
+def _chord_to_m(chord: np.ndarray) -> np.ndarray:
+    return 2.0 * EARTH_RADIUS_M * np.arcsin(np.clip(chord / 2.0, 0.0, 1.0))
 
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-    total_rows = len(df)
 
-    for idx, row in df.iterrows():
-        if idx % 10 == 0:
-            progress = (idx + 1) / total_rows
-            progress_bar.progress(progress)
-            status_text.text(f"Processing administrative lookup {idx + 1}/{total_rows}...")
+def _haversine_m(lat1, lon1, lat2, lon2) -> np.ndarray:
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dphi = p2 - p1
+    dlmb = np.radians(lon2) - np.radians(lon1)
+    a = np.sin(dphi / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dlmb / 2) ** 2
+    return 2 * EARTH_RADIUS_M * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
-        lat = row['Geopoint1-Latitude']
-        lon = row['Geopoint1-Longitude']
-        if pd.isna(lat) or pd.isna(lon) or lat == 0 or lon == 0:
-            continue
 
-        # Check cache before calling geocoder; if cached, no delay
-        cache_key = f"{lat:.6f},{lon:.6f}"
-        if cache_results and cache_key in st.session_state.gps_cache:
-            gps_data = st.session_state.gps_cache[cache_key]
-        else:
-            gps_data = get_gps_administration(lat, lon)
-            if enable_reverse_geocoding:
-                time.sleep(request_delay)  # only sleep after actual network request
+# ------------------------------------------------------------ spatial rules
+def nearest_points(xyz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Distance (m) and local index of the nearest other point.
 
-        df.loc[idx, 'GPS_Province'] = gps_data['gps_province']
-        df.loc[idx, 'GPS_District'] = gps_data['gps_district']
-        df.loc[idx, 'GPS_Village'] = gps_data['gps_village']
-        df.loc[idx, 'GPS_Full_Address'] = gps_data['full_address']
+    Exact duplicates are handled: the query returns the point itself and its
+    twin in arbitrary order, so the own index is skipped explicitly.
+    """
+    n = len(xyz)
+    if n < 2:
+        return np.full(n, np.nan), np.full(n, -1)
+    dist, idx = cKDTree(xyz).query(xyz, k=2)
+    first_is_other = idx[:, 0] != np.arange(n)
+    nn_idx = np.where(first_is_other, idx[:, 0], idx[:, 1])
+    nn_dist = np.where(first_is_other, dist[:, 0], dist[:, 1])
+    return _chord_to_m(nn_dist), nn_idx
 
-        province_sim = calculate_similarity(row['Province'], gps_data['gps_province'])
-        district_sim = calculate_similarity(row['District'], gps_data['gps_district'])
-        village_sim = calculate_similarity(row['Village'], gps_data['gps_village'])
 
-        df.loc[idx, 'Admin_Similarity_Province'] = province_sim
-        df.loc[idx, 'Admin_Similarity_District'] = district_sim
-        df.loc[idx, 'Admin_Similarity_Village'] = village_sim
+def nearest_other_village(
+    xyz: np.ndarray, codes: np.ndarray, radius_m: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Nearest point of a different village within radius_m (local indices)."""
+    n = len(xyz)
+    dist = np.full(n, np.nan)
+    idx = np.full(n, -1)
+    if n < 2:
+        return dist, idx
+    pairs = cKDTree(xyz).query_pairs(_m_to_chord(radius_m), output_type="ndarray")
+    if len(pairs) == 0:
+        return dist, idx
+    a, b = pairs[:, 0], pairs[:, 1]
+    keep = (codes[a] != codes[b]) & (codes[a] >= 0) & (codes[b] >= 0)
+    a, b = a[keep], b[keep]
+    if len(a) == 0:
+        return dist, idx
+    chord = np.linalg.norm(xyz[a] - xyz[b], axis=1)
+    src = np.concatenate([a, b])
+    dst = np.concatenate([b, a])
+    chords = np.concatenate([chord, chord])
+    order = np.lexsort((chords, src))  # by source point, then by distance
+    src, dst, chords = src[order], dst[order], chords[order]
+    first = np.r_[True, src[1:] != src[:-1]]
+    dist[src[first]] = _chord_to_m(chords[first])
+    idx[src[first]] = dst[first]
+    return dist, idx
 
-        if gps_data['gps_province'] == "Not Found":
-            df.loc[idx, 'Admin_Match_Status'] = "GPS Data Not Found"
-        elif (province_sim >= similarity_threshold and 
-              district_sim >= similarity_threshold and 
-              village_sim >= similarity_threshold):
-            df.loc[idx, 'Admin_Match_Status'] = "High Match"
-        elif (province_sim >= similarity_threshold and 
-              district_sim >= similarity_threshold):
-            df.loc[idx, 'Admin_Match_Status'] = "Province-District Match"
-        elif province_sim >= similarity_threshold:
-            df.loc[idx, 'Admin_Match_Status'] = "Province Match Only"
-        else:
-            df.loc[idx, 'Admin_Match_Status'] = "Low Match"
 
-    progress_bar.progress(1.0)
-    status_text.text("✅ Administrative comparison complete!")
-    return df
+def village_outliers(
+    lat: np.ndarray, lon: np.ndarray, codes: np.ndarray, params: GpsParams
+) -> tuple[np.ndarray, np.ndarray]:
+    """Distance to the village median centre and an IQR-based outlier flag."""
+    frame = pd.DataFrame({"v": codes, "lat": lat, "lon": lon})
+    grouped = frame.groupby("v")
+    centre_lat = grouped["lat"].transform("median").to_numpy()
+    centre_lon = grouped["lon"].transform("median").to_numpy()
+    frame["d"] = _haversine_m(lat, lon, centre_lat, centre_lon)
+    gd = frame.groupby("v")["d"]
+    q1 = gd.transform("quantile", 0.25)
+    q3 = gd.transform("quantile", 0.75)
+    count = gd.transform("count")
+    upper = q3 + params.iqr_multiplier * (q3 - q1)
+    flag = (
+        (codes >= 0) & (count >= params.min_village_points)
+        & ((q3 - q1) > 0) & (frame["d"] > upper)
+    )
+    return frame["d"].to_numpy(), flag.to_numpy()
 
-# ---------------- GPS Quality Assessment (Vectorised where possible) ----------------
-def check_gps_quality(df):
-    # Initialise columns
-    df['GPS_Issue_Reasons'] = ''
-    df['GPS_Issue_Description'] = ''
 
-    # Invalid coordinates
-    lat = df['Geopoint1-Latitude']
-    lon = df['Geopoint1-Longitude']
-    invalid = (lat.isna() | lon.isna() | (lat == 0) | (lon == 0) | 
-               (abs(lat) > 90) | (abs(lon) > 180))
-    df.loc[invalid, 'GPS_Issue_Reasons'] += 'INVALID,'
-    df.loc[invalid, 'GPS_Issue_Description'] += 'Missing, zero, or invalid coordinates; '
+def dense_clusters(xyz: np.ndarray, params: GpsParams) -> np.ndarray:
+    """DBSCAN labels (-1 = not in a dense cluster)."""
+    if len(xyz) < params.min_cluster_points:
+        return np.full(len(xyz), -1)
+    model = DBSCAN(
+        eps=_m_to_chord(params.cluster_radius_m),
+        min_samples=params.min_cluster_points,
+        algorithm="kd_tree",
+        n_jobs=-1,
+    )
+    return model.fit(xyz).labels_
 
-    # Too close to another point (duplicate)
-    dup = df['Nearest_Point_Distance_m'] <= near_distance_threshold
-    dup = dup.fillna(False)
-    df.loc[dup, 'GPS_Issue_Reasons'] += 'DUPLICATE,'
-    df.loc[dup, 'GPS_Issue_Description'] += 'Too close to another point; '
 
-    # Outlier
-    out = df['Is_Outlier']
-    df.loc[out, 'GPS_Issue_Reasons'] += 'OUTLIER,'
-    df.loc[out, 'GPS_Issue_Description'] += 'Outlier within village; '
+def analyze_gps(
+    df: pd.DataFrame, lat_col: str, lon_col: str, key_col: str,
+    village_col: str, params: GpsParams,
+) -> pd.DataFrame:
+    """Return a copy of df with the spatial quality columns added."""
+    out = df.copy()
+    n = len(out)
+    lat = coerce_coordinates(out[lat_col])
+    lon = coerce_coordinates(out[lon_col])
+    valid = valid_coordinates(lat, lon)
+    vi = np.flatnonzero(valid)
 
-    # Village conflict
-    conf = df['Conflict_Village_Distance_m'].notna()
-    df.loc[conf, 'GPS_Issue_Reasons'] += 'CONFLICT,'
-    df.loc[conf, 'GPS_Issue_Description'] += 'Too close to point from different village; '
+    keys = out[key_col].astype(str).to_numpy(dtype=object)
+    names = out[village_col].astype(str).to_numpy(dtype=object)
+    norm = out[village_col].astype("string").str.strip().str.casefold()
+    norm = norm.mask(norm == "")
+    codes_all = pd.factorize(norm)[0]  # missing village -> -1
 
-    # Cluster
-    clust = df['Is_In_Cluster']
-    df.loc[clust, 'GPS_Issue_Reasons'] += 'CLUSTER,'
-    df.loc[clust, 'GPS_Issue_Description'] += 'Part of dense point cluster; '
+    out["Nearest_Point_KEY"] = ""
+    out["Nearest_Point_Distance_m"] = np.nan
+    out["Close_another_village_point_KEY"] = ""
+    out["Close_another_village_point_Distance_m"] = np.nan
+    out["Conflict_Village_KEY"] = ""
+    out["Conflict_Village_Name"] = ""
+    out["Conflict_Village_Distance_m"] = np.nan
+    out["Is_Outlier"] = False
+    out["Distance_To_Village_Center_m"] = np.nan
+    out["Is_In_Cluster"] = False
+    out["Cluster_ID"] = -1
 
-    # Admin mismatch (if column exists)
-    if 'Admin_Match_Status' in df.columns:
-        admin_bad = (df['Admin_Match_Status'].str.contains('Low Match', na=False) |
-                     df['Admin_Match_Status'].str.contains('Not Found', na=False))
-        df.loc[admin_bad, 'GPS_Issue_Reasons'] += 'ADMIN_MISMATCH,'
-        df.loc[admin_bad, 'GPS_Issue_Description'] += 'Administrative data mismatch; '
+    if len(vi) == 0:
+        return out
 
-    # Clean up trailing commas
-    df['GPS_Issue_Reasons'] = df['GPS_Issue_Reasons'].str.rstrip(',')
-    df['GPS_Issue_Description'] = df['GPS_Issue_Description'].str.rstrip('; ')
+    xyz = _to_xyz(lat[vi], lon[vi])
+    codes = codes_all[vi]
+    k_valid, v_valid = keys[vi], names[vi]
 
-    # Set NONE where no issues
-    no_issues = df['GPS_Issue_Reasons'] == ''
-    df.loc[no_issues, 'GPS_Issue_Reasons'] = 'NONE'
-    df.loc[no_issues, 'GPS_Issue_Description'] = 'No issues detected'
+    def pick(source: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        return np.where(idx >= 0, source[np.clip(idx, 0, None)], "")
 
-    df['GPS_Accurate'] = df['GPS_Issue_Reasons'] == 'NONE'
-    return df
+    nn_dist, nn_idx = nearest_points(xyz)
+    out.loc[valid, "Nearest_Point_Distance_m"] = nn_dist
+    out.loc[valid, "Nearest_Point_KEY"] = pick(k_valid, nn_idx)
 
-# ---------------- Main App ----------------
-st.title("📍 GPS Quality & Administrative Data Check")
+    radius = max(params.near_distance_m, params.cluster_radius_m)
+    ov_dist, ov_idx = nearest_other_village(xyz, codes, radius)
+    out.loc[valid, "Close_another_village_point_Distance_m"] = ov_dist
+    out.loc[valid, "Close_another_village_point_KEY"] = pick(k_valid, ov_idx)
+    conflict = ov_dist <= params.near_distance_m  # NaN compares False
+    conflict_idx = np.where(conflict, ov_idx, -1)
+    out.loc[valid, "Conflict_Village_Distance_m"] = np.where(conflict, ov_dist, np.nan)
+    out.loc[valid, "Conflict_Village_KEY"] = pick(k_valid, conflict_idx)
+    out.loc[valid, "Conflict_Village_Name"] = pick(v_valid, conflict_idx)
 
-st.markdown("""
-This app analyses GPS accuracy and compares provided administrative data with GPS-derived information.
-""")
+    dist_centre, outlier = village_outliers(lat[vi], lon[vi], codes, params)
+    out.loc[valid, "Distance_To_Village_Center_m"] = dist_centre
+    out.loc[valid, "Is_Outlier"] = outlier
 
-uploaded_file = st.file_uploader("Upload CSV file with GPS data", type=["csv"])
+    labels = dense_clusters(xyz, params)
+    out.loc[valid, "Cluster_ID"] = labels
+    out.loc[valid, "Is_In_Cluster"] = labels != -1
+    return out
 
-if uploaded_file is not None:
-    with st.spinner("Reading CSV file..."):
-        df = read_csv_with_encoding(uploaded_file)
-    
-    if df is not None:
-        st.success(f"✅ Successfully loaded {len(df)} records")
-        
-        with st.expander("📋 Data Preview", expanded=True):
-            st.dataframe(df.head())
-        
-        required_columns = ['Province', 'District', 'Village', 'Geopoint1-Latitude', 'Geopoint1-Longitude', 'KEY']
-        missing_columns = [col for col in required_columns if col not in df.columns]
-        
-        if missing_columns:
-            st.error(f"❌ Missing required columns: {', '.join(missing_columns)}")
-            st.info(f"Available columns: {', '.join(df.columns.tolist())}")
-        else:
-            st.subheader("Processing Options")
-            col1, col2 = st.columns(2)
-            with col1:
-                process_gps = st.checkbox("Perform GPS Quality Analysis", value=True)
-            with col2:
-                process_admin = st.checkbox("Compare Administrative Data", value=True)
-            
-            if st.button("🚀 Start Complete Analysis", type="primary"):
-                tab1, tab2, tab3, tab4 = st.tabs(["📊 GPS Analysis", "🏛️ Admin Comparison", "📈 Results", "💾 Download"])
-                
-                # Always initialise columns that might be used later
-                df['Nearest_Point_Distance_m'] = np.nan
-                df['Nearest_Point_KEY'] = ''
-                df['Is_Outlier'] = False
-                df['Distance_To_Village_Center_m'] = 0.0
-                df['Is_In_Cluster'] = False
-                df['Cluster_ID'] = -1
-                df['Conflict_Village_KEY'] = ''
-                df['Conflict_Village_Name'] = ''
-                df['Conflict_Village_Distance_m'] = np.nan
-                
-                with tab1:
-                    if process_gps:
-                        st.subheader("GPS Quality Analysis")
-                        with st.spinner("Processing GPS quality..."):
-                            lat = df['Geopoint1-Latitude'].values
-                            lon = df['Geopoint1-Longitude'].values
-                            
-                            # Nearest points
-                            nearest_dist, nearest_idx = find_nearest_points(df, lat, lon)
-                            df['Nearest_Point_Distance_m'] = nearest_dist
-                            df['Nearest_Point_KEY'] = [df.iloc[int(idx)]['KEY'] if idx != -1 else '' for idx in nearest_idx]
-                            
-                            # Outliers
-                            df = detect_outliers_within_village(df)
-                            
-                            # Clusters
-                            df = detect_clusters(df)
-                            
-                            # Village conflicts
-                            conflict_key, conflict_name, conflict_dist = detect_village_conflicts_kdtree(
-                                df, lat, lon, near_distance_threshold
-                            )
-                            df['Conflict_Village_KEY'] = conflict_key
-                            df['Conflict_Village_Name'] = conflict_name
-                            df['Conflict_Village_Distance_m'] = conflict_dist
-                            
-                            st.success("✅ GPS quality analysis complete!")
-                
-                with tab2:
-                    if process_admin:
-                        st.subheader("Administrative Data Comparison")
-                        st.info("⚠️ Note: Reverse geocoding requires internet and may be rate-limited. Large datasets will take longer.")
-                        df = compare_administrative_data(df)
-                        
-                        st.subheader("Comparison Results")
-                        col1, col2, col3, col4 = st.columns(4)
-                        with col1:
-                            high_match = (df['Admin_Match_Status'] == 'High Match').sum()
-                            st.metric("High Matches", high_match)
-                        with col2:
-                            province_match = (df['Admin_Match_Status'] == 'Province Match Only').sum()
-                            st.metric("Province Matches", province_match)
-                        with col3:
-                            low_match = (df['Admin_Match_Status'] == 'Low Match').sum()
-                            st.metric("Low Matches", low_match)
-                        with col4:
-                            not_found = (df['Admin_Match_Status'] == 'GPS Data Not Found').sum()
-                            st.metric("GPS Data Not Found", not_found)
-                        
-                        st.subheader("Sample Comparisons")
-                        comparison_cols = ['KEY', 'Province', 'GPS_Province', 'Admin_Similarity_Province',
-                                         'District', 'GPS_District', 'Admin_Similarity_District',
-                                         'Admin_Match_Status']
-                        st.dataframe(df[comparison_cols].head(10))
-                    else:
-                        # If admin not processed, still set status
-                        df['Admin_Match_Status'] = "Not Checked"
-                
-                with tab3:
-                    st.subheader("Final Results")
-                    df = check_gps_quality(df)
-                    
-                    col1, col2, col3 = st.columns(3)
-                    accurate_count = df['GPS_Accurate'].sum()
-                    total_count = len(df)
-                    accuracy_percent = (accurate_count / total_count * 100) if total_count > 0 else 0
-                    
-                    with col1:
-                        st.metric("Overall GPS Accuracy", f"{accuracy_percent:.1f}%", 
-                                 f"{accurate_count}/{total_count}")
-                    with col2:
-                        if 'Admin_Match_Status' in df.columns:
-                            admin_match = (df['Admin_Match_Status'].str.contains('Match', na=False)).sum()
-                            admin_percent = (admin_match / total_count * 100) if total_count > 0 else 0
-                            st.metric("Admin Data Match", f"{admin_percent:.1f}%")
-                        else:
-                            st.metric("Admin Data Match", "N/A")
-                    with col3:
-                        issue_count = total_count - accurate_count
-                        st.metric("Points with Issues", issue_count)
-                    
-                    st.subheader("Issue Breakdown")
-                    if issue_count > 0:
-                        all_issues = df[df['GPS_Issue_Reasons'] != 'NONE']['GPS_Issue_Reasons'].str.split(',').explode()
-                        issue_counts = all_issues.value_counts()
-                        st.bar_chart(issue_counts)
-                    else:
-                        st.success("🎉 All points are accurate!")
-                    
-                    st.subheader("Processed Data Sample")
-                    display_cols = ['KEY', 'Village', 'GPS_Accurate', 'GPS_Issue_Reasons', 
-                                  'Admin_Match_Status', 'Nearest_Point_Distance_m']
-                    st.dataframe(df[display_cols].head(10))
-                
-                with tab4:
-                    st.subheader("Download Results")
-                    csv = df.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-                    
-                    col1, col2, col3 = st.columns(3)
-                    with col1:
-                        st.download_button(
-                            label="📥 Download Full Results",
-                            data=csv,
-                            file_name="gps_admin_full_results.csv",
-                            mime="text/csv"
-                        )
-                    with col2:
-                        issues_df = df[df['GPS_Accurate'] == False]
-                        if not issues_df.empty:
-                            issues_csv = issues_df.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-                            st.download_button(
-                                label="📥 Download Issues Only",
-                                data=issues_csv,
-                                file_name="gps_issues_only.csv",
-                                mime="text/csv"
-                            )
-                    with col3:
-                        summary_data = {
-                            'Metric': ['Total Points', 'Accurate GPS Points', 'GPS Accuracy Rate',
-                                      'Points with GPS Issues', 'High Admin Matches',
-                                      'Low Admin Matches', 'GPS Data Not Found',
-                                      'Outliers Detected', 'Village Conflicts', 'Points in Clusters'],
-                            'Count': [total_count, accurate_count, f"{accuracy_percent:.1f}%",
-                                     issue_count, 
-                                     (df['Admin_Match_Status'] == 'High Match').sum() if 'Admin_Match_Status' in df.columns else 0,
-                                     (df['Admin_Match_Status'] == 'Low Match').sum() if 'Admin_Match_Status' in df.columns else 0,
-                                     (df['Admin_Match_Status'] == 'GPS Data Not Found').sum() if 'Admin_Match_Status' in df.columns else 0,
-                                     df['Is_Outlier'].sum(), 
-                                     (df['Conflict_Village_Distance_m'] <= near_distance_threshold).sum(),
-                                     df['Is_In_Cluster'].sum()]
-                        }
-                        summary_df = pd.DataFrame(summary_data)
-                        summary_csv = summary_df.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-                        st.download_button(
-                            label="📥 Download Summary",
-                            data=summary_csv,
-                            file_name="gps_analysis_summary.csv",
-                            mime="text/csv"
-                        )
+
+# ------------------------------------------------------------ name matching
+def normalize_name(value) -> str:
+    if value is None or (isinstance(value, float) and np.isnan(value)) or pd.isna(value):
+        return ""
+    text = unicodedata.normalize("NFKD", str(value))
+    text = "".join(c for c in text if not unicodedata.combining(c)).casefold()
+    text = re.sub(r"[^\w\s]", " ", text)
+    words = [w for w in text.split() if w not in _GENERIC_WORDS]
+    return " ".join(words)
+
+
+try:  # rapidfuzz is much faster, difflib is the fallback
+    from rapidfuzz import fuzz as _fuzz
+
+    def _ratio(a: str, b: str) -> float:
+        return float(_fuzz.ratio(a, b))
+except ImportError:  # pragma: no cover
+    def _ratio(a: str, b: str) -> float:
+        return SequenceMatcher(None, a, b).ratio() * 100.0
+
+
+def name_similarity(provided: pd.Series, derived: pd.Series) -> np.ndarray:
+    """Similarity (0-100) per row, computed once per unique name pair."""
+    pairs = pd.DataFrame({
+        "a": provided.map(normalize_name).to_numpy(),
+        "b": derived.map(normalize_name).to_numpy(),
+    })
+    group = pairs.groupby(["a", "b"], sort=False).ngroup().to_numpy()
+    uniq = pairs.drop_duplicates()  # same first-appearance order as ngroup
+    scores = np.array([
+        0.0 if (not a or not b) else (100.0 if a == b else _ratio(a, b))
+        for a, b in zip(uniq["a"], uniq["b"])
+    ])
+    return scores[group]
+
+
+def compare_admin(
+    df: pd.DataFrame, province_col: str, district_col: str,
+    gps_province: np.ndarray, gps_district: np.ndarray, threshold: float,
+) -> pd.DataFrame:
+    """Add GPS-derived admin names, similarities and a match status."""
+    out = df.copy()
+    out["GPS_Province"] = pd.Series(gps_province, index=out.index).fillna("Not Found")
+    out["GPS_District"] = pd.Series(gps_district, index=out.index).fillna("Not Found")
+    out["Admin_Similarity_Province"] = name_similarity(out[province_col], out["GPS_Province"])
+    out["Admin_Similarity_District"] = name_similarity(out[district_col], out["GPS_District"])
+
+    prov_ok = out["Admin_Similarity_Province"] >= threshold
+    dist_ok = out["Admin_Similarity_District"] >= threshold
+    found = (out["GPS_Province"] != "Not Found") | (out["GPS_District"] != "Not Found")
+    out["Admin_Match_Status"] = np.select(
+        [~found, prov_ok & dist_ok, prov_ok],
+        [STATUS_NOT_FOUND, STATUS_HIGH, STATUS_PROVINCE_ONLY],
+        default=STATUS_LOW,
+    )
+    return out
+
+
+# ------------------------------------------------------------- admin lookup
+def lookup_polygons(
+    lat: np.ndarray, lon: np.ndarray, boundaries, province_col: str | None,
+    district_col: str | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Province and district names from an admin boundary GeoDataFrame."""
+    import geopandas as gpd
+
+    n = len(lat)
+    prov = np.full(n, None, dtype=object)
+    dist = np.full(n, None, dtype=object)
+    valid = valid_coordinates(lat, lon)
+    vi = np.flatnonzero(valid)
+    if len(vi) == 0:
+        return prov, dist
+    cols = [c for c in (province_col, district_col) if c]
+    polys = boundaries[cols + ["geometry"]]
+    if polys.crs is None:
+        polys = polys.set_crs(4326)
     else:
-        st.error("Failed to read the CSV file. Please check the file format.")
-else:
-    st.info("📁 Please upload a CSV file to begin processing")
+        polys = polys.to_crs(4326)
+    points = gpd.GeoDataFrame(
+        {"row": vi}, geometry=gpd.points_from_xy(lon[vi], lat[vi]), crs=4326
+    )
+    joined = gpd.sjoin(points, polys, how="left", predicate="intersects")
+    joined = joined[~joined.index.duplicated(keep="first")].sort_index()
+    if province_col:
+        prov[vi] = joined[province_col].to_numpy(dtype=object)
+    if district_col:
+        dist[vi] = joined[district_col].to_numpy(dtype=object)
+    return prov, dist
 
-st.markdown("""
-<style>
-    .stTabs [data-baseweb="tab-list"] { gap: 2px; }
-    .stTabs [data-baseweb="tab"] { height: 50px; white-space: pre-wrap; background-color: #f0f2f6; border-radius: 4px 4px 0px 0px; gap: 1px; padding-top: 10px; padding-bottom: 10px; }
-    .stTabs [aria-selected="true"] { background-color: #4CAF50; color: white; }
-</style>
-""", unsafe_allow_html=True)
+
+def lookup_osm(
+    lat: np.ndarray, lon: np.ndarray, cache: dict, delay: float = 1.0,
+    progress=None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Province and district from Nominatim, one request per unique location.
+
+    Coordinates are rounded to 4 decimals (about 11 m) so repeated points share
+    a request. Failed requests are not cached, so a rerun retries them.
+    """
+    import time
+    from geopy.geocoders import Nominatim
+
+    n = len(lat)
+    prov = np.full(n, None, dtype=object)
+    dist = np.full(n, None, dtype=object)
+    valid = valid_coordinates(lat, lon)
+    vi = np.flatnonzero(valid)
+    if len(vi) == 0:
+        return prov, dist
+
+    pts = pd.DataFrame({"la": np.round(lat[vi], 4), "lo": np.round(lon[vi], 4)})
+    gid = pts.groupby(["la", "lo"], sort=False).ngroup().to_numpy()
+    uniq = pts.drop_duplicates()
+    geolocator = Nominatim(user_agent="gps_quality_check", timeout=10)
+
+    results = []
+    total = len(uniq)
+    for i, (la, lo) in enumerate(zip(uniq["la"], uniq["lo"])):
+        key = f"{la:.4f},{lo:.4f}"
+        if key in cache:
+            value = cache[key]
+        else:
+            try:
+                loc = geolocator.reverse((la, lo), exactly_one=True, language="en")
+                addr = loc.raw.get("address", {}) if loc and loc.raw else {}
+                value = (
+                    addr.get("state") or addr.get("province"),
+                    addr.get("county") or addr.get("district") or addr.get("state_district"),
+                )
+                cache[key] = value
+            except Exception:
+                value = None
+            time.sleep(delay)
+        results.append(value or (None, None))
+        if progress and (i % 10 == 0 or i == total - 1):
+            progress((i + 1) / total)
+
+    res = np.array(results, dtype=object).reshape(-1, 2)
+    prov[vi] = res[gid, 0]
+    dist[vi] = res[gid, 1]
+    return prov, dist
+
+
+# ------------------------------------------------------------ final verdict
+def finalize_quality(
+    df: pd.DataFrame, lat_col: str, lon_col: str, params: GpsParams
+) -> pd.DataFrame:
+    """Combine all rules into reason codes, descriptions and the Yes/No flag."""
+    out = df.copy()
+    lat = coerce_coordinates(out[lat_col])
+    lon = coerce_coordinates(out[lon_col])
+    status = out["Admin_Match_Status"] if "Admin_Match_Status" in out else None
+
+    rules = [
+        ("INVALID", ~valid_coordinates(lat, lon),
+         "Missing, zero, or invalid coordinates"),
+        ("DUPLICATE", (out["Nearest_Point_Distance_m"] <= params.near_distance_m).to_numpy(),
+         "Too close to another point"),
+        ("OUTLIER", out["Is_Outlier"].to_numpy(), "Outlier within village"),
+        ("CONFLICT", out["Conflict_Village_Distance_m"].notna().to_numpy(),
+         "Too close to point from different village"),
+        ("CLUSTER", out["Is_In_Cluster"].to_numpy(), "Part of dense point cluster"),
+    ]
+    if status is not None:
+        bad = status.isin([STATUS_LOW, STATUS_NOT_FOUND]).to_numpy()
+        rules.append(("ADMIN_MISMATCH", bad, "Administrative data mismatch"))
+
+    reasons = pd.Series("", index=out.index, dtype=object)
+    texts = pd.Series("", index=out.index, dtype=object)
+    for code, mask, text in rules:
+        mask = pd.Series(np.asarray(mask, dtype=bool), index=out.index)
+        reasons = reasons.mask(mask, reasons + code + ",")
+        texts = texts.mask(mask, texts + text + "; ")
+    reasons = reasons.str.rstrip(",")
+    texts = texts.str.rstrip("; ")
+    clean = reasons == ""
+    out["GPS_Issue_Reasons"] = reasons.mask(clean, "NONE")
+    out["GPS_Issue_Description"] = texts.mask(clean, "No issues detected")
+    out["GPS_Accurate"] = np.where(clean, "Yes", "No")
+    return out
