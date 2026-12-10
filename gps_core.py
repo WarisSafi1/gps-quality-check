@@ -262,20 +262,39 @@ def name_similarity(provided: pd.Series, derived: pd.Series) -> np.ndarray:
 
 def compare_admin(
     df: pd.DataFrame, province_col: str, district_col: str,
-    gps_province: np.ndarray, gps_district: np.ndarray, threshold: float,
+    gps_province: np.ndarray | None, gps_district: np.ndarray | None,
+    threshold: float,
 ) -> pd.DataFrame:
-    """Add GPS-derived admin names, similarities and a match status."""
-    out = df.copy()
-    out["GPS_Province"] = pd.Series(gps_province, index=out.index).fillna("Not Found")
-    out["GPS_District"] = pd.Series(gps_district, index=out.index).fillna("Not Found")
-    out["Admin_Similarity_Province"] = name_similarity(out[province_col], out["GPS_Province"])
-    out["Admin_Similarity_District"] = name_similarity(out[district_col], out["GPS_District"])
+    """Add GPS-derived admin names, similarities and a match status.
 
-    prov_ok = out["Admin_Similarity_Province"] >= threshold
-    dist_ok = out["Admin_Similarity_District"] >= threshold
-    found = (out["GPS_Province"] != "Not Found") | (out["GPS_District"] != "Not Found")
+    Pass None for a level the boundary file does not have; that level is then
+    left out of the comparison instead of counting as a mismatch.
+    """
+    out = df.copy()
+    n = len(out)
+    levels = {}
+    for label, col, derived in (("Province", province_col, gps_province),
+                                ("District", district_col, gps_district)):
+        if derived is None:
+            out[f"GPS_{label}"] = "Not Available"
+            out[f"Admin_Similarity_{label}"] = 100.0
+            levels[label] = (np.ones(n, dtype=bool), np.ones(n, dtype=bool))
+        else:
+            out[f"GPS_{label}"] = pd.Series(derived, index=out.index).fillna("Not Found")
+            out[f"Admin_Similarity_{label}"] = name_similarity(out[col], out[f"GPS_{label}"])
+            levels[label] = (
+                (out[f"Admin_Similarity_{label}"] >= threshold).to_numpy(),
+                (out[f"GPS_{label}"] != "Not Found").to_numpy(),
+            )
+
+    prov_ok, _ = levels["Province"]
+    dist_ok, _ = levels["District"]
+    found = np.zeros(n, dtype=bool)
+    for label, derived in (("Province", gps_province), ("District", gps_district)):
+        if derived is not None:
+            found |= levels[label][1]
     out["Admin_Match_Status"] = np.select(
-        [~found, prov_ok & dist_ok, prov_ok],
+        [~found, prov_ok & dist_ok, prov_ok & (gps_province is not None)],
         [STATUS_NOT_FOUND, STATUS_HIGH, STATUS_PROVINCE_ONLY],
         default=STATUS_LOW,
     )
@@ -312,59 +331,6 @@ def lookup_polygons(
         prov[vi] = joined[province_col].to_numpy(dtype=object)
     if district_col:
         dist[vi] = joined[district_col].to_numpy(dtype=object)
-    return prov, dist
-
-
-def lookup_osm(
-    lat: np.ndarray, lon: np.ndarray, cache: dict, delay: float = 1.0,
-    progress=None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Province and district from Nominatim, one request per unique location.
-
-    Coordinates are rounded to 4 decimals (about 11 m) so repeated points share
-    a request. Failed requests are not cached, so a rerun retries them.
-    """
-    import time
-    from geopy.geocoders import Nominatim
-
-    n = len(lat)
-    prov = np.full(n, None, dtype=object)
-    dist = np.full(n, None, dtype=object)
-    valid = valid_coordinates(lat, lon)
-    vi = np.flatnonzero(valid)
-    if len(vi) == 0:
-        return prov, dist
-
-    pts = pd.DataFrame({"la": np.round(lat[vi], 4), "lo": np.round(lon[vi], 4)})
-    gid = pts.groupby(["la", "lo"], sort=False).ngroup().to_numpy()
-    uniq = pts.drop_duplicates()
-    geolocator = Nominatim(user_agent="gps_quality_check", timeout=10)
-
-    results = []
-    total = len(uniq)
-    for i, (la, lo) in enumerate(zip(uniq["la"], uniq["lo"])):
-        key = f"{la:.4f},{lo:.4f}"
-        if key in cache:
-            value = cache[key]
-        else:
-            try:
-                loc = geolocator.reverse((la, lo), exactly_one=True, language="en")
-                addr = loc.raw.get("address", {}) if loc and loc.raw else {}
-                value = (
-                    addr.get("state") or addr.get("province"),
-                    addr.get("county") or addr.get("district") or addr.get("state_district"),
-                )
-                cache[key] = value
-            except Exception:
-                value = None
-            time.sleep(delay)
-        results.append(value or (None, None))
-        if progress and (i % 10 == 0 or i == total - 1):
-            progress((i + 1) / total)
-
-    res = np.array(results, dtype=object).reshape(-1, 2)
-    prov[vi] = res[gid, 0]
-    dist[vi] = res[gid, 1]
     return prov, dist
 
 
