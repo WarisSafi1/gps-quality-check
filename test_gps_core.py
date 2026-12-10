@@ -204,3 +204,11 @@ def test_polygon_lookup_same_column_for_both_levels():
     polys = gpd.GeoDataFrame({"name": ["West"]}, geometry=[box(0, 0, 10, 10)], crs=4326)
     prov, dist = g.lookup_polygons(np.array([5.0]), np.array([5.0]), polys, "name", "name")
     assert prov[0] == "West" and dist[0] == "West"
+
+
+def test_compare_admin_skips_level_missing_from_boundaries():
+    df = pd.DataFrame({"Province": ["Kabul", "Kabul"], "District": ["Paghman", "Paghman"]})
+    dist = np.array(["Paghman", "Bagrami"], dtype=object)
+    out = g.compare_admin(df, "Province", "District", None, dist, 85)
+    assert list(out["Admin_Match_Status"]) == [g.STATUS_HIGH, g.STATUS_LOW]
+    assert (out["GPS_Province"] == "Not Available").all()
