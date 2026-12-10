@@ -16,6 +16,17 @@ numpy
 geopy
 streamlit
 chardet
+streamlit
+pandas
+numpy
+scipy
+scikit-learn
+chardet
+rapidfuzz
+geopy
+geopandas
+pyogrio
+shapely
 
 
 
